@@ -16,7 +16,7 @@ OUTPUT_DIR     = Path(__file__).parent / "output"
 CHART_JS_LOCAL = Path(__file__).parent / "chartjs.min.js"
 CHART_JS_CDN   = "https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"
 
-PLAN_UNITS = 1_000   # annual plan is in MNT thousands
+PLAN_UNITS = 1_000_000   # annual plan is in MNT millions
 NGL_BANKS  = {"trade development bank", "tdb", "khan bank", "khanbank",
                "хаан банк", "худалдаа хөгжлийн банк"}
 MN_MONTHS  = ["1-р сар", "2-р сар", "3-р сар", "4-р сар", "5-р сар", "6-р сар",
@@ -248,12 +248,17 @@ def parse_raw_sheet(path):
 
     # Detect explanation column before assigning budget_col.
     # 5-col format (Jan/Feb/Mar/Jun files): label, actual, budget, diff, Explanation
-    # 3-col format (Apr/May files): label, actual, Explanation (no budget col)
+    # 4-col format (Apr/May/Jun files, updated): label, actual, budget, Explanation (unnamed header)
+    # 3-col format (older Apr/May files): label, actual, Explanation (no budget col)
     expl_col   = find_col(df, "Explanation", "Тайлбар", "Note")
     if expl_col is None and df.shape[1] == 3:
         # The third column is explanations, not budget
         expl_col   = df.columns[2]
         budget_col = None
+    elif expl_col is None and df.shape[1] == 4:
+        # Budget is the 3rd column; the 4th is explanations with a blank/unnamed header
+        budget_col = df.columns[2]
+        expl_col   = df.columns[3]
     else:
         budget_col = df.columns[2] if df.shape[1] > 2 else None
 
@@ -449,12 +454,17 @@ def parse_annual_plan(path):
                                 for mc in month_cols]
                 return [0] * 12
 
+            cogs          = monthly_row("TOTAL COGS", "НИЙТ ББӨ")
+            opex          = monthly_row("TOTAL OPERATING EXPENSES", "TOTAL OPEX", "Total OpEx")
+            finance_costs = monthly_row("TOTAL FINANCE COSTS", "НИЙТ САНХҮҮГИЙН ЗАРДАЛ")
             out["monthly"] = {
-                "labels":      EN_MONTHS,
-                "revenue":     monthly_row("TOTAL REVENUE", "НИЙТ БОРЛУУЛАЛТ", "Total Revenue"),
-                "gross_profit":monthly_row("GROSS PROFIT", "Gross Profit"),
-                "opex":        monthly_row("TOTAL OPERATING EXPENSES", "TOTAL OPEX", "Total OpEx"),
-                "net_profit":  monthly_row("NET PROFIT", "ЦЭВЭР АШИГ", "Net Profit"),
+                "labels":        EN_MONTHS,
+                "revenue":       monthly_row("TOTAL REVENUE", "НИЙТ БОРЛУУЛАЛТ", "Total Revenue"),
+                "gross_profit":  monthly_row("GROSS PROFIT", "Gross Profit"),
+                "opex":          opex,
+                "net_profit":    monthly_row("NET PROFIT", "ЦЭВЭР АШИГ", "Net Profit"),
+                "investments":   monthly_row("Fixed asset purchase", "Үндсэн хөрөнгө худалдан авалт"),
+                "total_costs":   [c + o + f for c, o, f in zip(cogs, opex, finance_costs)],
             }
             break
 
@@ -532,21 +542,36 @@ def period_kpis(tbl, col_idx):
 # Alert builder
 # ---------------------------------------------------------------------------
 
-def build_alerts(tbl):
-    """Return list of alert dicts sorted by impact (abs MNT variance)."""
+def build_alerts(tbl, idx=None):
+    """Return list of alert dicts sorted by impact (abs MNT variance).
+
+    idx selects which period to evaluate: an int column index, "ytd" for a
+    cumulative Jan-to-latest view, or None (default) for the latest column —
+    which keeps using the dedicated full-month budget sheet for pacing.
+    """
     alerts = []
     last = len(tbl["col_headers"]) - 1  # most recent column
-    period_label = tbl["col_headers"][last]   # e.g. "Jun 1–28"
+    if idx is None:
+        idx = last
+    is_latest = (idx == last)
+    period_label = ("YTD (" + tbl["col_headers"][0] + "–" + tbl["col_headers"][last] + ")"
+                    if idx == "ytd" else tbl["col_headers"][idx])
+    budget_kind  = "YTD budget" if idx == "ytd" else "full-month budget"
 
     # Full-month column indexes (day == 0) for catch-up payment detection
     sort_keys        = tbl.get("col_sort_keys", [])
     full_month_idxs  = [i for i, sk in enumerate(sort_keys) if sk[1] == 0]
-    # Last 2 full-month columns before the current period
-    recent_fm_idxs   = [i for i in full_month_idxs if i < last][-2:]
+    # Last 2 full-month columns before the evaluated period
+    before            = last if idx == "ytd" else idx
+    recent_fm_idxs    = [i for i in full_month_idxs if i < before][-2:]
 
     for r in tbl["rows"]:
-        actual = r["actuals"][last] if r["actuals"] else 0
-        budget = r["jun_budget"]
+        if idx == "ytd":
+            actual = sum(r["actuals"])
+            budget = sum(r["budgets"])
+        else:
+            actual = r["actuals"][idx] if idx < len(r["actuals"]) else 0
+            budget = r["jun_budget"] if is_latest else (r["budgets"][idx] if idx < len(r["budgets"]) else 0)
         note   = r.get("note", "")
 
         if budget == 0 and actual == 0:
@@ -585,7 +610,7 @@ def build_alerts(tbl):
                     "impact": budget,
                     "label":  r["display"],
                     "cat":    r["category"],
-                    "text":   (f"0 received in {period_label} vs {fmt_mnt(budget)} MNT full-month budget — "
+                    "text":   (f"0 received in {period_label} vs {fmt_mnt(budget)} MNT {budget_kind} — "
                                f"100% shortfall"),
                     "tag":    "Revenue miss",
                     "note":   note,
@@ -605,7 +630,7 @@ def build_alerts(tbl):
                     "impact": abs(actual - budget),
                     "label":  r["display"],
                     "cat":    r["category"],
-                    "text":   (f"{fmt_mnt(actual)} received in {period_label} vs {fmt_mnt(budget)} full-month budget "
+                    "text":   (f"{fmt_mnt(actual)} received in {period_label} vs {fmt_mnt(budget)} {budget_kind} "
                                f"({100 + pct:.0f}% of target)"),
                     "tag":    "Shortfall",
                     "note":   note,
@@ -624,7 +649,7 @@ def build_alerts(tbl):
                     "impact": abs(actual - budget),
                     "label":  r["display"],
                     "cat":    r["category"],
-                    "text":   (f"{fmt_mnt(actual)} spent in {period_label} vs {fmt_mnt(budget)} full-month budget "
+                    "text":   (f"{fmt_mnt(actual)} spent in {period_label} vs {fmt_mnt(budget)} {budget_kind} "
                                f"(+{pct:.0f}% over{catch_up})"),
                     "tag":    "Over budget",
                     "note":   note,
@@ -632,6 +657,126 @@ def build_alerts(tbl):
 
     alerts.sort(key=lambda a: (-a["impact"], a["sev"]))
     return alerts
+
+
+# ---------------------------------------------------------------------------
+# Period view builder — cockpit + alerts for one selectable period
+# ---------------------------------------------------------------------------
+
+def _cockpit_dynamic_html(total_in, in_bgt, card_in_cls, tag_in_cls, tag_in_txt,
+                           total_out, out_bgt, card_out_cls, tag_out_cls, tag_out_txt,
+                           net, net_bgt, card_net_cls, net_color,
+                           internal_funding_fmt, internal_funding_detail):
+    return (
+        f'<div class="card {card_in_cls}">'
+        f'<div class="lbl">Cash inflows</div>'
+        f'<div class="val">{fmt_mnt(total_in)}</div>'
+        f'<div class="sub">Budget: {fmt_mnt(in_bgt)} MNT</div>'
+        f'<div class="tag {tag_in_cls}">{tag_in_txt}</div>'
+        f'</div>'
+        f'<div class="card {card_out_cls}">'
+        f'<div class="lbl">Cash outflows</div>'
+        f'<div class="val">{fmt_mnt(total_out)}</div>'
+        f'<div class="sub">Budget: {fmt_mnt(out_bgt)} MNT</div>'
+        f'<div class="tag {tag_out_cls}">{tag_out_txt}</div>'
+        f'</div>'
+        f'<div class="card {card_net_cls}">'
+        f'<div class="lbl">Net cash flow</div>'
+        f'<div class="val {net_color}">{fmt_mnt(net)}</div>'
+        f'<div class="sub">Budget: {fmt_mnt(net_bgt)} MNT</div>'
+        f'</div>'
+        f'<div class="card">'
+        f'<div class="lbl">Internal funding received</div>'
+        f'<div class="val" style="color:var(--plan)">{internal_funding_fmt}</div>'
+        f'<div class="sub">{internal_funding_detail}</div>'
+        f'</div>'
+    )
+
+
+def build_period_view(tbl, idx):
+    """Build the cockpit + alerts data for one selectable period.
+
+    idx: an int column index (a single month), or "ytd" for a cumulative
+    Jan-to-latest view. Returns a dict consumed both for the initial
+    server-rendered page and as JSON for the client-side period switcher.
+    """
+    last = len(tbl["col_headers"]) - 1
+    is_latest = (idx == last)
+
+    if idx == "ytd":
+        label = f"YTD ({tbl['col_headers'][0]}–{tbl['col_headers'][last]})"
+        total_in = total_out = 0.0
+        for r in tbl["rows"]:
+            v = sum(r["actuals"])
+            if r["is_inflow"]:
+                total_in += v
+            else:
+                total_out += v
+        in_bgt  = sum(sum(r["budgets"]) for r in tbl["rows"] if r["is_inflow"])
+        out_bgt = sum(sum(r["budgets"]) for r in tbl["rows"] if not r["is_inflow"])
+    else:
+        label = tbl["col_headers"][idx]
+        total_in, total_out, _ = period_kpis(tbl, idx)
+        if is_latest:
+            in_bgt  = sum(r["jun_budget"] for r in tbl["rows"] if r["is_inflow"])
+            out_bgt = sum(r["jun_budget"] for r in tbl["rows"] if not r["is_inflow"])
+        else:
+            in_bgt  = sum(r["budgets"][idx] for r in tbl["rows"]
+                          if r["is_inflow"] and idx < len(r["budgets"]))
+            out_bgt = sum(r["budgets"][idx] for r in tbl["rows"]
+                          if not r["is_inflow"] and idx < len(r["budgets"]))
+
+    net     = total_in - total_out
+    net_bgt = in_bgt - out_bgt
+
+    # Internal funding breakdown for this period
+    int_funding_rows = [r for r in tbl["rows"] if r["category"] == "Internal funding"]
+    if idx == "ytd":
+        funding_value = lambda r: sum(r["actuals"])
+    else:
+        funding_value = lambda r: r["actuals"][idx] if idx < len(r["actuals"]) else 0
+    int_funding_total = sum(funding_value(r) for r in int_funding_rows)
+    int_funding_parts = [
+        f"{r['display'].split('—')[0].strip()}: {fmt_mnt(funding_value(r))}"
+        for r in int_funding_rows if funding_value(r) != 0
+    ]
+    internal_funding_fmt    = fmt_mnt(int_funding_total) if int_funding_total else "—"
+    internal_funding_detail = (" &nbsp;|&nbsp; ".join(int_funding_parts)
+                                if int_funding_parts else "No transfers this period")
+
+    in_pct  = total_in / in_bgt * 100 if in_bgt else 0
+    out_pct = total_out / out_bgt * 100 if out_bgt else 0
+    card_in_cls  = "card-crit" if in_pct < 20 else ("card-warn" if in_pct < 60 else "card-ok")
+    card_out_cls = "card-ok" if out_pct < 60 else ("card-warn" if out_pct < 90 else "card-crit")
+    card_net_cls = "card-warn" if net < 0 else "card-ok"
+    net_color    = "v-bad" if net < 0 else "v-good"
+    tag_in_txt   = f"{in_pct:.0f}% of budget received" if in_bgt else "No budget reference"
+    tag_in_cls   = "tag-crit" if in_pct < 20 else ("tag-warn" if in_pct < 60 else "tag-ok")
+    tag_out_txt  = f"{out_pct:.0f}% of budget used" if out_bgt else "No budget reference"
+    tag_out_cls  = "tag-ok" if out_pct < 60 else ("tag-warn" if out_pct < 85 else "tag-crit")
+
+    cockpit_html = _cockpit_dynamic_html(
+        total_in, in_bgt, card_in_cls, tag_in_cls, tag_in_txt,
+        total_out, out_bgt, card_out_cls, tag_out_cls, tag_out_txt,
+        net, net_bgt, card_net_cls, net_color,
+        internal_funding_fmt, internal_funding_detail,
+    )
+
+    alerts = build_alerts(tbl, idx)
+    if idx == "ytd":
+        alerts_period_text = f"comparing {label} cumulative actuals vs cumulative budget"
+    elif is_latest:
+        alerts_period_text = f"comparing {label} MTD actuals vs full {label} budget"
+    else:
+        alerts_period_text = f"comparing {label} actuals vs {label} budget"
+
+    return {
+        "label":              label,
+        "cockpit_html":       cockpit_html,
+        "n_alerts":           len(alerts),
+        "alerts_html":        _alerts_html(alerts),
+        "alerts_period_text": alerts_period_text,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -703,7 +848,10 @@ def _make_table(group_rows, headers, title, subtitle, show_jun_budget=True):
         for i, (a, b) in enumerate(zip(actuals, budgets)):
             cls = cell_cls(a, b, is_inflow)
             txt = fmt_mnt(a) if a != 0 else "—"
-            td_vals += f'<td class="num {cls}">{txt}</td>'
+            actual_attr = f"{a:,.0f} MNT"
+            budget_attr = f"{b:,.0f} MNT" if b else "not set"
+            td_vals += (f'<td class="num {cls}" data-actual="{actual_attr}" '
+                        f'data-budget="{budget_attr}">{txt}</td>')
 
         jb_cell = ""
         if show_jun_budget:
@@ -1012,9 +1160,19 @@ header h1 {{ font-size: 17px; font-weight: 600; }}
 .cg {{ color: var(--good); }}
 .co {{ color: var(--warn); }}
 .cr {{ color: var(--bad);  }}
-.cy {{ color: var(--warn); font-style: italic; }}
+.cy {{ color: var(--bank); font-style: italic; }}
 .cz {{ color: #3a3f5c; }}
 .tot {{ font-weight: 700; }}
+
+/* Hover/click tooltip for tracker cells — see JS at bottom of page */
+.ft td.num[data-actual] {{ cursor: help; }}
+.value-tip {{
+  position: fixed; display: none; z-index: 1000; pointer-events: none;
+  background: #05060a; border: 1px solid var(--border); color: var(--text);
+  padding: 6px 10px; border-radius: 6px; font-size: 11px; line-height: 1.5;
+  box-shadow: 0 4px 16px rgba(0,0,0,.4); white-space: nowrap;
+}}
+.value-tip b {{ color: var(--muted); font-weight: 600; }}
 
 /* ── Chart area ── */
 .charts {{
@@ -1038,106 +1196,132 @@ footer {{
   padding: 12px 32px; border-top: 1px solid var(--border);
   font-size: 10px; color: var(--muted);
 }}
+
+/* ── Collapsible sections (every section title click-to-expand/collapse) ── */
+.collapsible-section {{ margin-bottom: 4px; }}
+.collapsible-section > summary {{
+  cursor: pointer; list-style: none; user-select: none;
+}}
+.collapsible-section > summary::-webkit-details-marker {{ display: none; }}
+.section-toggle {{ margin-left: auto; font-size: 10px; color: var(--muted); font-weight: 400; }}
+.collapsible-section > summary .section-toggle::after {{ content: '▲ collapse'; }}
+.collapsible-section:not([open]) > summary .section-toggle::after {{ content: '▼ expand'; }}
+
+/* ── Period switcher ── */
+.period-select {{
+  background: var(--surf2); border: 1px solid var(--border); color: var(--text);
+  border-radius: 6px; padding: 3px 8px; font-size: 11px; font-family: var(--font);
+  cursor: pointer;
+}}
 </style>
 </head>
 <body>
 
 <header>
   <h1>NGL finance dashboard</h1>
-  <span class="badge">Period: {period_label}</span>
+  <span class="badge">Period: <span id="period-badge-label">{period_label}</span></span>
+  <select id="period-select" class="period-select" onchange="applyPeriod(this.value)">
+    {period_options_html}
+  </select>
   <span class="badge badge-right">Generated {generated_at}</span>
 </header>
 
 <div class="main">
 
   <!-- ── Executive cockpit ── -->
-  <div class="section-header"><span class="dot d-cash"></span>Cash position — {period_label}</div>
-  <div class="cockpit">
+  <details class="collapsible-section" open>
+    <summary class="section-header">
+      <span class="dot d-cash"></span>Cash position — <span id="period-badge-label2">{period_label}</span>
+      <span class="section-toggle"></span>
+    </summary>
+    <div class="cockpit">
 
-    <div class="card {card_in_cls}">
-      <div class="lbl">Cash inflows</div>
-      <div class="val">{total_in_fmt}</div>
-      <div class="sub">Budget: {total_in_bgt_fmt} MNT</div>
-      <div class="tag {tag_in_cls}">{tag_in_txt}</div>
+      <div id="cockpit-dynamic" style="display:contents">
+        {cockpit_dynamic_html}
+      </div>
+
+      <div class="card">
+        <div class="lbl">Bank balance (NGL)</div>
+        <div class="val" style="color:var(--bank)">{bank_mnt_fmt}</div>
+        <div class="sub">{bank_usd_fmt} &nbsp;|&nbsp; TDB + Khan Bank</div>
+      </div>
+
+      <div class="card {gap_cls}">
+        <div class="lbl">June cash gap</div>
+        <div class="val {gap_color}">{gap_fmt}</div>
+        <div class="sub">Bank {bank_mnt_fmt} vs {remaining_out_fmt} remaining June obligations</div>
+        <div class="tag {gap_tag_cls}">{gap_tag}</div>
+      </div>
+
     </div>
-
-    <div class="card {card_out_cls}">
-      <div class="lbl">Cash outflows</div>
-      <div class="val">{total_out_fmt}</div>
-      <div class="sub">Budget: {total_out_bgt_fmt} MNT</div>
-      <div class="tag {tag_out_cls}">{tag_out_txt}</div>
-    </div>
-
-    <div class="card {card_net_cls}">
-      <div class="lbl">Net cash flow</div>
-      <div class="val {net_color}">{net_fmt}</div>
-      <div class="sub">Budget: {net_bgt_fmt} MNT</div>
-    </div>
-
-    <div class="card">
-      <div class="lbl">Internal funding received</div>
-      <div class="val" style="color:var(--plan)">{internal_funding_fmt}</div>
-      <div class="sub">{internal_funding_detail}</div>
-    </div>
-
-    <div class="card">
-      <div class="lbl">Bank balance (NGL)</div>
-      <div class="val" style="color:var(--bank)">{bank_mnt_fmt}</div>
-      <div class="sub">{bank_usd_fmt} &nbsp;|&nbsp; TDB + Khan Bank</div>
-    </div>
-
-    <div class="card {gap_cls}">
-      <div class="lbl">June cash gap</div>
-      <div class="val {gap_color}">{gap_fmt}</div>
-      <div class="sub">Bank {bank_mnt_fmt} vs {remaining_out_fmt} remaining June obligations</div>
-      <div class="tag {gap_tag_cls}">{gap_tag}</div>
-    </div>
-
-  </div>
+  </details>
 
   <!-- ── Critical alerts (collapsible) ── -->
-  <details class="alerts-panel" open>
+  <details class="collapsible-section alerts-panel" open>
     <summary class="section-header">
-      <span class="dot d-alert"></span>Alerts — {n_alerts} items
-      <span class="alerts-period">comparing {period_label} MTD actuals vs full June 2026 budget</span>
-      <span class="alerts-toggle"></span>
+      <span class="dot d-alert"></span>Alerts — <span id="alerts-count">{n_alerts} items</span>
+      <span class="alerts-period" id="alerts-period-text">{alerts_period_text}</span>
+      <span class="section-toggle"></span>
     </summary>
-    <div class="alerts">
+    <div class="alerts" id="alerts-body">
       {alerts_html}
     </div>
   </details>
 
-  <!-- ── Line-item tracker ── -->
-  <div class="section-header"><span class="dot d-cash"></span>Cash flow tracker — line by line</div>
-  <div style="font-size:11px;color:var(--muted);margin-bottom:10px;">
-    {col_legend}
-    Jun 2026 budget: approved full-month budget. &nbsp;
-    Colours: <span class="cg">green = on/under budget</span> &nbsp;
-    <span class="co">amber = moderately over</span> &nbsp;
-    <span class="cr">red = significantly over or revenue missed</span> &nbsp;
-    <span class="cy">italic amber = unbudgeted</span>
-  </div>
-  {table_html}
-
   <!-- ── P&L vs annual plan ── -->
-  <div class="section-header"><span class="dot d-plan"></span>P&amp;L — YTD vs 2026 annual plan</div>
-  <div class="pl-cards">
-    {pl_cards_html}
-  </div>
+  <details class="collapsible-section" open>
+    <summary class="section-header">
+      <span class="dot d-plan"></span>P&amp;L — YTD vs 2026 annual plan
+      <span class="section-toggle"></span>
+    </summary>
+    <div class="pl-cards">
+      {pl_cards_html}
+    </div>
+  </details>
 
   <!-- ── Bank balances ── -->
-  <div class="section-header"><span class="dot d-bank"></span>NGL bank balances — TDB &amp; Khan Bank</div>
-  <div class="bank-cards">
-    {bank_cards_html}
-  </div>
+  <details class="collapsible-section" open>
+    <summary class="section-header">
+      <span class="dot d-bank"></span>NGL bank balances — TDB &amp; Khan Bank
+      <span class="section-toggle"></span>
+    </summary>
+    <div class="bank-cards">
+      {bank_cards_html}
+    </div>
+  </details>
 
   <!-- ── P&L trend charts ── -->
-  <div class="section-header"><span class="dot d-plan"></span>2026 plan vs actuals — full year</div>
-  <div class="charts">
-    <div class="chart-card"><h3>Revenue — plan vs actuals (MNT)</h3><p class="chart-note">OT transit transactions excluded from actuals</p><canvas id="c1"></canvas></div>
-    <div class="chart-card"><h3>OPEX — plan vs actuals (MNT)</h3><p class="chart-note">OT transit transactions excluded from actuals</p><canvas id="c2"></canvas></div>
-    <div class="chart-card"><h3>Net profit plan (MNT) — red = loss</h3><canvas id="c3"></canvas></div>
-  </div>
+  <details class="collapsible-section" open>
+    <summary class="section-header">
+      <span class="dot d-plan"></span>2026 plan vs actuals — full year
+      <span class="section-toggle"></span>
+    </summary>
+    <div class="charts">
+      <div class="chart-card"><h3>Revenue — plan vs actuals (MNT)</h3><p class="chart-note">OT transit transactions excluded from actuals</p><canvas id="c1"></canvas></div>
+      <div class="chart-card"><h3>OPEX — plan vs actuals (MNT)</h3><p class="chart-note">OT transit transactions excluded from actuals</p><canvas id="c2"></canvas></div>
+      <div class="chart-card"><h3>Net profit plan (MNT) — red = loss</h3><canvas id="c3"></canvas></div>
+      <div class="chart-card"><h3>Investments — plan vs actuals (MNT)</h3><p class="chart-note">Fixed asset / capex purchases only</p><canvas id="c4"></canvas></div>
+      <div class="chart-card"><h3>Total costs — plan vs actuals (MNT)</h3><p class="chart-note">COGS + OPEX + finance costs. OT transit excluded from actuals</p><canvas id="c5"></canvas></div>
+    </div>
+  </details>
+
+  <!-- ── Line-item tracker ── -->
+  <details class="collapsible-section" open>
+    <summary class="section-header">
+      <span class="dot d-cash"></span>Cash flow tracker — line by line
+      <span class="section-toggle"></span>
+    </summary>
+    <div style="font-size:11px;color:var(--muted);margin-bottom:10px;">
+      {col_legend}
+      Jun 2026 budget: approved full-month budget. &nbsp;
+      Colours: <span class="cg">green = on/under budget</span> &nbsp;
+      <span class="co">amber = moderately over</span> &nbsp;
+      <span class="cr">red = significantly over or revenue missed</span> &nbsp;
+      <span class="cy">italic blue = unbudgeted</span> &nbsp;
+      Hover any number for the exact budget vs actual.
+    </div>
+    {table_html}
+  </details>
 
 </div>
 
@@ -1146,6 +1330,50 @@ footer {{
 </footer>
 
 <script>
+/* Period switcher — swaps the cockpit cards and alerts for the selected
+   month (or "Year to date") using pre-built HTML per period, no reload. */
+const PERIODS = {periods_json};
+function applyPeriod(key) {{
+  const p = PERIODS[key];
+  if (!p) return;
+  document.getElementById('period-badge-label').textContent  = p.label;
+  document.getElementById('period-badge-label2').textContent = p.label;
+  document.getElementById('cockpit-dynamic').innerHTML  = p.cockpit_html;
+  document.getElementById('alerts-count').textContent   = p.n_alerts + ' items';
+  document.getElementById('alerts-period-text').textContent = p.alerts_period_text;
+  document.getElementById('alerts-body').innerHTML      = p.alerts_html;
+}}
+
+/* Tracker cell tooltip — shows actual vs budget on hover (desktop) and
+   tap (touch/click), positioned next to the cursor to avoid clipping
+   inside the horizontally-scrollable table wrapper. */
+(function() {{
+  const tip = document.createElement('div');
+  tip.className = 'value-tip';
+  document.body.appendChild(tip);
+
+  function render(el, x, y) {{
+    tip.innerHTML = `<b>Actual:</b> ${{el.dataset.actual}}<br><b>Budget:</b> ${{el.dataset.budget}}`;
+    const vw = window.innerWidth, vh = window.innerHeight;
+    tip.style.display = 'block';
+    const tw = tip.offsetWidth, th = tip.offsetHeight;
+    tip.style.left = Math.min(x + 14, vw - tw - 8) + 'px';
+    tip.style.top  = Math.min(y + 14, vh - th - 8) + 'px';
+  }}
+  function hide() {{ tip.style.display = 'none'; }}
+
+  document.addEventListener('mousemove', e => {{
+    const el = e.target.closest('td.num[data-actual]');
+    if (el) render(el, e.clientX, e.clientY); else hide();
+  }});
+  document.addEventListener('mouseleave', hide);
+  document.addEventListener('click', e => {{
+    const el = e.target.closest('td.num[data-actual]');
+    if (el) {{ render(el, e.clientX, e.clientY); e.stopPropagation(); }}
+    else hide();
+  }});
+}})();
+
 const SCALE = {{
   x: {{ ticks: {{ color: '#8b90a8', font: {{ size: 10 }} }}, grid: {{ color: '#2e3150' }} }},
   y: {{ ticks: {{ color: '#8b90a8', font: {{ size: 10 }} }}, grid: {{ color: '#2e3150' }} }}
@@ -1190,9 +1418,11 @@ function netProfitBar(id) {{
   }});
 }}
 
-planActual('c1', P.revenue, P.revenue_actual, '#7c83e0', 'Revenue');
-planActual('c2', P.opex,    P.opex_actual,    '#f5a623', 'OPEX');
+planActual('c1', P.revenue,     P.revenue_actual,     '#7c83e0', 'Revenue');
+planActual('c2', P.opex,        P.opex_actual,        '#f5a623', 'OPEX');
 netProfitBar('c3');
+planActual('c4', P.investments, P.investments_actual, '#4fc3f7', 'Investments');
+planActual('c5', P.total_costs, P.total_costs_actual, '#e05c5c', 'Total costs');
 </script>
 </body>
 </html>
@@ -1276,53 +1506,40 @@ def render_html(tbl, plan, bank, all_weekly):
     else:
         chartjs_tag = f'<script src="{CHART_JS_CDN}"></script>'
 
-    # Cockpit KPIs from most recent column
+    # Build cockpit + alerts for every selectable period: each month plus a
+    # cumulative "Year to date" view. The header dropdown swaps between these
+    # client-side (see PERIODS in the <script> block) — no regeneration needed.
     last = len(tbl["col_headers"]) - 1
-    total_in, total_out, net = period_kpis(tbl, last)
+    periods = {str(i): build_period_view(tbl, i) for i in range(len(tbl["col_headers"]))}
+    periods["ytd"] = build_period_view(tbl, "ytd")
 
-    # Jun budget totals for cockpit reference
-    in_bgt  = sum(r["jun_budget"] for r in tbl["rows"] if r["is_inflow"])
-    out_bgt = sum(r["jun_budget"] for r in tbl["rows"] if not r["is_inflow"])
-    net_bgt = in_bgt - out_bgt
+    default_view         = periods[str(last)]
+    period_label          = default_view["label"]
+    cockpit_dynamic_html  = default_view["cockpit_html"]
+    n_alerts              = default_view["n_alerts"]
+    alerts_html           = default_view["alerts_html"]
+    alerts_period_text    = default_view["alerts_period_text"]
 
-    total_bank   = bank["total_mnt"]
-    period_label = tbl["last_period"]
+    period_options_html = "".join(
+        f'<option value="{i}"{" selected" if i == last else ""}>{tbl["col_headers"][i]}</option>'
+        for i in range(len(tbl["col_headers"]))
+    ) + '<option value="ytd">Year to date</option>'
 
-    # Internal funding breakdown for cockpit card
-    int_funding_rows = [r for r in tbl["rows"] if r["category"] == "Internal funding"]
-    int_funding_total = sum(r["actuals"][last] for r in int_funding_rows
-                            if last < len(r["actuals"]))
-    int_funding_parts = [
-        f"{r['display'].split('—')[0].strip()}: {fmt_mnt(r['actuals'][last])}"
-        for r in int_funding_rows if last < len(r["actuals"]) and r["actuals"][last] != 0
-    ]
-    internal_funding_fmt    = fmt_mnt(int_funding_total) if int_funding_total else "—"
-    internal_funding_detail = " &nbsp;|&nbsp; ".join(int_funding_parts) if int_funding_parts else "No transfers this period"
+    total_bank = bank["total_mnt"]
 
-    # Cockpit card classes
-    in_pct  = total_in / in_bgt * 100 if in_bgt else 0
-    out_pct = total_out / out_bgt * 100 if out_bgt else 0
-
-    card_in_cls  = "card-crit" if in_pct < 20 else ("card-warn" if in_pct < 60 else "card-ok")
-    card_out_cls = "card-ok" if out_pct < 60 else ("card-warn" if out_pct < 90 else "card-crit")
-    card_net_cls = "card-warn" if net < 0 else "card-ok"
-    net_color    = "v-bad" if net < 0 else "v-good"
-
-    tag_in_txt  = f"{in_pct:.0f}% of budget received" if in_bgt else "No budget reference"
-    tag_in_cls  = "tag-crit" if in_pct < 20 else ("tag-warn" if in_pct < 60 else "tag-ok")
-    tag_out_txt = f"{out_pct:.0f}% of budget used" if out_bgt else "No budget reference"
-    tag_out_cls = "tag-ok" if out_pct < 60 else ("tag-warn" if out_pct < 85 else "tag-crit")
-
-    # June cash gap: bank balance vs remaining June budget obligations
-    # Remaining = full-month budget minus what has already been spent MTD
-    remaining_out = max(0.0, out_bgt - total_out)
-    cash_gap      = total_bank - remaining_out   # negative = shortfall
-    gap_cls       = "card-crit" if cash_gap < 0 else "card-ok"
-    gap_color     = "v-bad" if cash_gap < 0 else "v-good"
-    gap_tag       = ("Shortfall — bank insufficient for remaining obligations"
-                     if cash_gap < 0
-                     else "Bank covers remaining June obligations")
-    gap_tag_cls   = "tag-crit" if cash_gap < 0 else "tag-ok"
+    # June cash gap: bank balance vs remaining June budget obligations.
+    # Always pinned to the latest/current period — a forward-looking runway
+    # check against today's real bank balance, independent of the period picker.
+    _, total_out_latest, _ = period_kpis(tbl, last)
+    out_bgt_latest = sum(r["jun_budget"] for r in tbl["rows"] if not r["is_inflow"])
+    remaining_out  = max(0.0, out_bgt_latest - total_out_latest)
+    cash_gap       = total_bank - remaining_out   # negative = shortfall
+    gap_cls        = "card-crit" if cash_gap < 0 else "card-ok"
+    gap_color      = "v-bad" if cash_gap < 0 else "v-good"
+    gap_tag        = ("Shortfall — bank insufficient for remaining obligations"
+                      if cash_gap < 0
+                      else "Bank covers remaining June obligations")
+    gap_tag_cls    = "tag-crit" if cash_gap < 0 else "tag-ok"
 
     # Legend — auto-derive from column headers
     sort_keys = tbl.get("col_sort_keys", [])
@@ -1342,9 +1559,6 @@ def render_html(tbl, plan, bank, all_weekly):
         )
     col_legend = " &nbsp;\n    ".join(legend_parts) + (" &nbsp;" if legend_parts else "")
 
-    # Alerts
-    alerts = build_alerts(tbl)
-
     # P&L cards
     vt_dict = plan["vt"]
     pl_items = [
@@ -1360,7 +1574,7 @@ def render_html(tbl, plan, bank, all_weekly):
     # Plan monthly for charts
     plan_monthly = plan.get("monthly") or {
         "labels": EN_MONTHS, "revenue": [0]*12, "gross_profit": [0]*12,
-        "opex": [0]*12, "net_profit": [0]*12
+        "opex": [0]*12, "net_profit": [0]*12, "investments": [0]*12, "total_costs": [0]*12
     }
 
     # Monthly actuals from cash flow table (full-month columns only, day==0).
@@ -1371,8 +1585,10 @@ def render_html(tbl, plan, bank, all_weekly):
     sort_keys    = tbl.get("col_sort_keys", [])
     month_col    = {sk[0]: i for i, sk in enumerate(sort_keys)
                     if sk[1] == 0 and 1 <= sk[0] <= 12}
-    act_revenue  = [None] * 12
-    act_opex     = [None] * 12
+    act_revenue     = [None] * 12
+    act_opex        = [None] * 12
+    act_investments = [None] * 12
+    act_total_costs = [None] * 12
     for month_num, ci in month_col.items():
         mi = month_num - 1
         act_revenue[mi] = sum(
@@ -1384,23 +1600,28 @@ def render_html(tbl, plan, bank, all_weekly):
             if r["category"] in ("Opex", "Other")
             and not any(t in r["label"].lower() for t in OT_TRANSIT)
         )
-    plan_monthly["revenue_actual"] = act_revenue   # None where no data
-    plan_monthly["opex_actual"]    = act_opex
+        act_investments[mi] = sum(
+            r["actuals"][ci] for r in tbl["rows"] if r["category"] == "Fixed assets"
+        )
+        act_total_costs[mi] = sum(
+            r["actuals"][ci] for r in tbl["rows"]
+            if not r["is_inflow"] and not any(t in r["label"].lower() for t in OT_TRANSIT)
+        )
+    plan_monthly["revenue_actual"]     = act_revenue   # None where no data
+    plan_monthly["opex_actual"]        = act_opex
+    plan_monthly["investments_actual"] = act_investments
+    plan_monthly["total_costs_actual"] = act_total_costs
 
     return HTML.format(
         chartjs_tag      = chartjs_tag,
         period_label     = period_label,
         generated_at     = generated_at,
-        # Cockpit
-        total_in_fmt     = fmt_mnt(total_in),
-        total_in_bgt_fmt = fmt_mnt(in_bgt),
-        total_out_fmt    = fmt_mnt(total_out),
-        total_out_bgt_fmt= fmt_mnt(out_bgt),
-        net_fmt          = fmt_mnt(net),
-        net_bgt_fmt      = fmt_mnt(net_bgt),
-        net_color        = net_color,
-        internal_funding_fmt    = internal_funding_fmt,
-        internal_funding_detail = internal_funding_detail,
+        # Period switcher
+        period_options_html = period_options_html,
+        periods_json         = json.dumps(periods),
+        # Cockpit — dynamic cards (inflows/outflows/net/internal funding) swap
+        # per selected period; bank balance + cash gap stay pinned to latest.
+        cockpit_dynamic_html = cockpit_dynamic_html,
         bank_mnt_fmt     = fmt_mnt(bank["total_mnt"]),
         bank_usd_fmt     = fmt_usd(bank["total_usd"]),
         gap_fmt          = fmt_mnt(cash_gap),
@@ -1409,16 +1630,10 @@ def render_html(tbl, plan, bank, all_weekly):
         gap_tag          = gap_tag,
         gap_tag_cls      = gap_tag_cls,
         remaining_out_fmt= fmt_mnt(remaining_out),
-        card_in_cls      = card_in_cls,
-        card_out_cls     = card_out_cls,
-        card_net_cls     = card_net_cls,
-        tag_in_txt       = tag_in_txt,
-        tag_in_cls       = tag_in_cls,
-        tag_out_txt      = tag_out_txt,
-        tag_out_cls      = tag_out_cls,
         # Alerts
-        n_alerts         = len(alerts),
-        alerts_html      = _alerts_html(alerts),
+        n_alerts             = n_alerts,
+        alerts_html          = alerts_html,
+        alerts_period_text   = alerts_period_text,
         # Table
         col_legend       = col_legend,
         table_html       = build_split_tables_html(tbl),
